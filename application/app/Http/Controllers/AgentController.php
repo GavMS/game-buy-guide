@@ -85,6 +85,49 @@ class AgentController extends Controller
     }
 
     /**
+     * Proxy the live game-search query to the Python backend's autocomplete
+     * endpoint. Keeps the backend URL out of client-side JS, same pattern as
+     * initiateCheck()/checkStatus() below.
+     */
+    public function searchGame(Request $request)
+    {
+        // A too-short/missing query is a normal mid-typing state, not an
+        // error — respond the same way the Python backend does (empty
+        // results) instead of throwing a validation exception. This route
+        // isn't under /api/*, so a thrown ValidationException would render
+        // as an HTML redirect (see bootstrap/app.php's shouldRenderJsonWhen)
+        // instead of JSON, which would break the frontend's fetch() call.
+        $query = trim((string) $request->query('q', ''));
+        if (mb_strlen($query) < 2 || mb_strlen($query) > 100) {
+            return response()->json(['results' => []]);
+        }
+
+        try {
+            $backendUrl = config('services.backend_api.url');
+            $response = Http::timeout(5)->get($backendUrl . '/search-game', [
+                'q' => $query,
+            ]);
+
+            if ($response->successful()) {
+                return response()->json($response->json());
+            }
+
+            Log::warning("Backend search API responded with error: " . $response->status() . ".");
+        } catch (\Exception $e) {
+            Log::info("External backend API unreachable during search: " . $e->getMessage());
+        }
+
+        // Backend returned a non-2xx (e.g. 503 because Steam was unreachable)
+        // or couldn't be reached at all. Either way, tell the frontend
+        // honestly rather than fabricating results — it can fall back to
+        // letting the user submit without a confirmed selection.
+        return response()->json([
+            'error'   => 'search_unavailable',
+            'message' => 'Game search is temporarily unavailable.',
+        ], 503);
+    }
+
+    /**
      * Render the dynamic results dashboard view.
      */
     public function results($id)

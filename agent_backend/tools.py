@@ -32,6 +32,44 @@ from langchain_core.tools import tool  # @tool turns a normal function into an A
 _review_cache = {}
 
 
+def _search_steam_game(game_name: str) -> dict:
+    """Search the Steam store for a game name. Returns {"items": [...]} with
+    the raw Steam storesearch items (each has id, name, tiny_image, ...).
+    Network/HTTP failures propagate uncaught, same as the inline code this
+    replaced — callers that need to distinguish "Steam down" from "zero
+    matches" should catch requests.RequestException themselves."""
+    search_url = "https://store.steampowered.com/api/storesearch/"
+    search_params = {"term": game_name, "l": "english", "cc": "US"}
+    search_resp = requests.get(search_url, params=search_params, timeout=10)
+    search_resp.raise_for_status()
+    search_data = search_resp.json()
+    return {"items": search_data.get("items", [])}
+
+
+def search_games_for_autocomplete(query: str, limit: int = 8) -> dict:
+    """For the frontend's live search dropdown. Returns either:
+      {"results": [{"app_id", "name", "tiny_image"}, ...]} — zero results
+      means Steam responded fine but found nothing ("game tidak ditemukan").
+      {"error": "..."} — Steam itself was unreachable (a different case the
+      frontend should treat as "search unavailable", not "not found")."""
+    try:
+        search_result = _search_steam_game(query)
+    except requests.RequestException:
+        return {"error": "Steam search is temporarily unavailable."}
+
+    items = search_result["items"][:limit]
+    return {
+        "results": [
+            {
+                "app_id": item["id"],
+                "name": item["name"],
+                "tiny_image": item.get("tiny_image"),
+            }
+            for item in items
+        ]
+    }
+
+
 def _sentiment_scores(text: str):
     """Collapse the 5-star model's output into (positive_pct, negative_pct).
 
@@ -66,13 +104,8 @@ def get_steam_reviews(game_name: str) -> str:
     """Search the Steam store for a game and fetch up to 50 recent English reviews."""
 
     # Step 1: search Steam for the game name to get its numeric app ID
-    search_url = "https://store.steampowered.com/api/storesearch/"
-    search_params = {"term": game_name, "l": "english", "cc": "US"}
-    search_resp = requests.get(search_url, params=search_params, timeout=10)
-    search_resp.raise_for_status()  # crashes loudly if Steam returns an error status
-    search_data = search_resp.json()
-
-    items = search_data.get("items", [])
+    search_result = _search_steam_game(game_name)
+    items = search_result["items"]
     if not items:
         # Return an error dict as a JSON string — the agent will read this
         return json.dumps({"error": f"No Steam game found for '{game_name}'"})
@@ -234,13 +267,8 @@ def get_recent_patches(game_name: str) -> str:
     """Fetch the 5 most recent Steam patch/update news items for a game."""
 
     # Same search step as get_steam_reviews — find the app ID first
-    search_url = "https://store.steampowered.com/api/storesearch/"
-    search_params = {"term": game_name, "l": "english", "cc": "US"}
-    search_resp = requests.get(search_url, params=search_params, timeout=10)
-    search_resp.raise_for_status()
-    search_data = search_resp.json()
-
-    items = search_data.get("items", [])
+    search_result = _search_steam_game(game_name)
+    items = search_result["items"]
     if not items:
         return json.dumps({"error": f"No Steam game found for '{game_name}'"})
 

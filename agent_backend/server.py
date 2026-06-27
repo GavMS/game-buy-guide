@@ -17,6 +17,7 @@ from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 from agent import run_agent
+from tools import search_games_for_autocomplete
 
 # FastAPI is the web framework — it handles incoming HTTP requests
 app = FastAPI(title="Game Buy Guide API", version="2.0.0")
@@ -134,3 +135,20 @@ def status(job_id: str):
             "summary": job["summary"],
             "message": job["message"],
         }
+
+
+# Lightweight autocomplete endpoint for the frontend's game-search dropdown.
+# Independent of the /guide -> /status job lifecycle above.
+@app.get("/search-game")
+def search_game(q: str = ""):
+    query = q.strip()
+    if len(query) < 2:
+        return {"results": []}
+
+    result = search_games_for_autocomplete(query)
+    if "error" in result:
+        # Steam itself was unreachable — distinct status so callers can tell
+        # this apart from a legitimate zero-match response.
+        raise HTTPException(status_code=503, detail=result["error"])
+
+    return {"results": result["results"]}

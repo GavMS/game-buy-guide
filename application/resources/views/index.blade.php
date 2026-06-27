@@ -113,6 +113,52 @@
             animation: spin 1s linear infinite;
         }
         @keyframes spin { to { transform: rotate(360deg); } }
+        .game-field-wrap { position: relative; }
+        .search-results {
+            position: absolute;
+            top: 100%;
+            left: 0;
+            right: 0;
+            background: var(--bg);
+            border: 1px solid var(--border-strong);
+            max-height: 280px;
+            overflow-y: auto;
+            z-index: 20;
+        }
+        .search-result-item {
+            display: flex;
+            align-items: center;
+            gap: 10px;
+            padding: 10px 14px;
+            cursor: pointer;
+            border-bottom: 1px solid var(--border);
+            transition: background 0.1s ease;
+        }
+        .search-result-item:last-child { border-bottom: none; }
+        .search-result-item:hover { background: var(--surface); }
+        .search-result-item img {
+            width: 46px;
+            height: 22px;
+            object-fit: cover;
+            flex-shrink: 0;
+            background: rgba(255,255,255,0.08);
+        }
+        .search-result-item span {
+            font-size: 14px;
+            color: var(--text);
+        }
+        .game-preview {
+            display: flex;
+            align-items: center;
+            gap: 10px;
+            margin-top: 10px;
+        }
+        .game-preview img {
+            width: 92px;
+            height: 43px;
+            object-fit: cover;
+            border: 1px solid var(--border);
+        }
     </style>
 </head>
 <body class="font-sans flex flex-col items-center justify-center p-4 md:p-8 selection:bg-white selection:text-[#1f2228]">
@@ -140,11 +186,16 @@
                 @csrf
 
                 <!-- Game Name (required) -->
-                <div>
+                <div class="game-field-wrap">
                     <label for="game" class="b-label block mb-2">[01] Which game? <span class="text-white/70">*</span></label>
-                    <input type="text" id="game" name="game" required placeholder="e.g., Cyberpunk 2077"
+                    <input type="text" id="game" name="game" required autocomplete="off" placeholder="e.g., Cyberpunk 2077"
                         class="b-input w-full py-3.5 px-4 text-base">
-                    <p class="text-white/30 text-xs mt-2 font-light">Any game on Steam — new releases included.</p>
+                    <div id="game-results" class="search-results hidden"></div>
+                    <p id="game-helper" class="text-white/30 text-xs mt-2 font-light">Start typing to search Steam — pick a game from the list.</p>
+                    <div id="game-preview" class="game-preview hidden">
+                        <img id="game-preview-img" src="" alt="">
+                        <span class="text-white/50 text-sm" id="game-preview-name"></span>
+                    </div>
                 </div>
 
                 <!-- Priorities (optional) -->
@@ -211,6 +262,124 @@
                 });
             });
 
+            // --- Game search-as-you-type combobox ---
+            const gameInput = document.getElementById('game');
+            const gameResults = document.getElementById('game-results');
+            const gameHelper = document.getElementById('game-helper');
+            const gamePreview = document.getElementById('game-preview');
+            const gamePreviewImg = document.getElementById('game-preview-img');
+            const gamePreviewName = document.getElementById('game-preview-name');
+
+            const HELPER_DEFAULT = 'Start typing to search Steam — pick a game from the list.';
+            const HELPER_NOT_FOUND = 'Game tidak ditemukan — coba nama lain.';
+            const HELPER_UNAVAILABLE = 'Steam search is temporarily unavailable — you can still type the exact name and submit.';
+            const HELPER_CONFIRMED = 'Confirmed — this is the exact Steam title we\'ll analyze.';
+
+            let selectedGame = null;       // set once the user clicks a real result
+            let searchUnreachable = false; // true if the last search call itself failed
+            let debounceTimer = null;
+            let latestQuery = '';
+
+            function clearSelection() {
+                selectedGame = null;
+                gamePreview.classList.add('hidden');
+            }
+
+            function setHelper(text, tone) {
+                gameHelper.textContent = text;
+                gameHelper.classList.remove('text-white/30', 'text-white/50');
+                gameHelper.classList.add(tone || 'text-white/30');
+            }
+
+            function hideResults() {
+                gameResults.classList.add('hidden');
+                gameResults.innerHTML = '';
+            }
+
+            function renderResults(items) {
+                gameResults.innerHTML = '';
+                items.forEach(item => {
+                    const row = document.createElement('div');
+                    row.className = 'search-result-item';
+                    row.innerHTML = `
+                        <img src="${item.tiny_image || ''}" alt="" onerror="this.style.visibility='hidden'">
+                        <span></span>
+                    `;
+                    row.querySelector('span').textContent = item.name;
+                    row.addEventListener('click', () => selectGame(item));
+                    gameResults.appendChild(row);
+                });
+                gameResults.classList.remove('hidden');
+            }
+
+            function selectGame(item) {
+                selectedGame = { name: item.name, app_id: item.app_id };
+                gameInput.value = item.name;
+                hideResults();
+                setHelper(HELPER_CONFIRMED, 'text-white/30');
+                gamePreviewImg.src = item.tiny_image || '';
+                gamePreviewName.textContent = item.name;
+                gamePreview.classList.remove('hidden');
+            }
+
+            async function runSearch(query) {
+                latestQuery = query;
+                try {
+                    const resp = await fetch(`{{ route('agent.search') }}?q=${encodeURIComponent(query)}`, {
+                        headers: { 'Accept': 'application/json' },
+                    });
+
+                    // A response for a stale (superseded) keystroke — ignore it.
+                    if (query !== latestQuery) return;
+
+                    if (resp.status === 503) {
+                        searchUnreachable = true;
+                        hideResults();
+                        setHelper(HELPER_UNAVAILABLE, 'text-white/50');
+                        return;
+                    }
+
+                    if (!resp.ok) throw new Error('search failed');
+
+                    const data = await resp.json();
+                    searchUnreachable = false;
+
+                    if (!data.results || data.results.length === 0) {
+                        hideResults();
+                        setHelper(HELPER_NOT_FOUND, 'text-white/50');
+                        return;
+                    }
+
+                    renderResults(data.results);
+                    setHelper(HELPER_DEFAULT, 'text-white/30');
+                } catch (err) {
+                    if (query !== latestQuery) return;
+                    searchUnreachable = true;
+                    hideResults();
+                    setHelper(HELPER_UNAVAILABLE, 'text-white/50');
+                }
+            }
+
+            gameInput.addEventListener('input', () => {
+                clearSelection();
+                const query = gameInput.value.trim();
+
+                if (debounceTimer) clearTimeout(debounceTimer);
+
+                if (query.length < 2) {
+                    hideResults();
+                    setHelper(HELPER_DEFAULT, 'text-white/30');
+                    return;
+                }
+
+                debounceTimer = setTimeout(() => runSearch(query), 280);
+            });
+
+            // Clicking outside the input/dropdown closes the dropdown
+            document.addEventListener('click', (e) => {
+                if (!e.target.closest('.game-field-wrap')) hideResults();
+            });
+
             const form = document.getElementById('check-form');
             const submitBtn = document.getElementById('submit-btn');
             const btnText = submitBtn.querySelector('span');
@@ -219,6 +388,16 @@
 
             form.addEventListener('submit', async (e) => {
                 e.preventDefault();
+
+                // "Nama game tersedia?" gate: block submission unless the user
+                // picked a real Steam result, OR the search service itself was
+                // unreachable (in which case we fall back to letting the
+                // backend resolve the name during analysis, same as before).
+                if (!selectedGame && !searchUnreachable) {
+                    setHelper(gameInput.value.trim().length >= 2 ? HELPER_NOT_FOUND : 'Please select a game from the list.', 'text-white/50');
+                    gameInput.focus();
+                    return;
+                }
 
                 submitBtn.disabled = true;
                 btnText.textContent = 'Reading recent reviews...';
